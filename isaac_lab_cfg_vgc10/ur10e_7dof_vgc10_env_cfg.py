@@ -156,10 +156,11 @@ class CommandsCfg:
         debug_vis=True,
         ranges=mdp.UniformPoseCommandCfg.Ranges(
             pos_x=(0.25, 0.85),
-            pos_y=(0.25, 1.75),
-            pos_z=(0.85, 1.45),
-            roll=(-0.5, 0.5),
-            pitch=(math.pi / 2.0 - 0.5, math.pi / 2.0 + 0.5),
+            pos_y=(0.10, 1.75),
+            pos_z=(0.82, 1.45),
+            # VGC10 tam asagi dik tutus: roll=-pi/2 (-90°), pitch=+1.047 (+60°), yaw=serbest
+            roll=(-math.pi / 2.0 - 0.45, -math.pi / 2.0 + 0.45),
+            pitch=(0.60, 1.45),
             yaw=(-math.pi, math.pi),
         ),
     )
