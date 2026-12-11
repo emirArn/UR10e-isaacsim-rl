@@ -158,9 +158,9 @@ class CommandsCfg:
             pos_x=(0.25, 0.85),
             pos_y=(0.10, 1.75),
             pos_z=(0.82, 1.45),
-            # VGC10 tam asagi dik tutus: roll=-pi/2 (-90°), pitch=+1.047 (+60°), yaw=serbest
-            roll=(-math.pi / 2.0 - 0.45, -math.pi / 2.0 + 0.45),
-            pitch=(0.60, 1.45),
+            # VGC10 yalnizca tam asagi dik tutus: roll=-pi/2 (-90°), pitch=+1.047 (+60°), yaw=serbest
+            roll=(-math.pi / 2.0 - 0.05, -math.pi / 2.0 + 0.05),
+            pitch=(1.00, 1.10),
             yaw=(-math.pi, math.pi),
         ),
     )
