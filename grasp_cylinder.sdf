@@ -1,0 +1,45 @@
+<?xml version="1.0"?>
+<sdf version="1.8">
+  <model name="GraspCylinder">
+    <static>false</static>
+    <link name="cylinder_link">
+      <inertial>
+        <mass>0.08</mass>
+        <inertia>
+          <ixx>0.000078</ixx>
+          <iyy>0.000078</iyy>
+          <izz>0.000023</izz>
+        </inertia>
+      </inertial>
+      <collision name="collision">
+        <geometry>
+          <cylinder>
+            <radius>0.024</radius>
+            <length>0.10</length>
+          </cylinder>
+        </geometry>
+        <surface>
+          <friction>
+            <ode>
+              <mu>2.5</mu>
+              <mu2>2.5</mu2>
+            </ode>
+          </friction>
+        </surface>
+      </collision>
+      <visual name="visual">
+        <geometry>
+          <cylinder>
+            <radius>0.024</radius>
+            <length>0.10</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.1 0.45 0.95 1</ambient>
+          <diffuse>0.1 0.45 0.95 1</diffuse>
+          <specular>0.3 0.3 0.3 1</specular>
+        </material>
+      </visual>
+    </link>
+  </model>
+</sdf>

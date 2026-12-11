@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""
+Autonomous 7-DoF Pure-RL Pick & Place Demo (Gazebo Harmonic).
+
+Drives the running rl_controller_node.py via /target_pose and commands
+OnRobot 2FG7 via /sim/sim_gripper_controller/joint_trajectory:
+  1. Open 2FG7
+  2. Pre-Grasp (15 cm above cylinder on conveyor)
+  3. Grasp (straight down onto cylinder)
+  4. Close 2FG7
+  5. Lift (+22 cm straight up)
+  6. Move along 2m linear rail to drop zone (towards stackable_bin)
+  7. Open 2FG7 (release!)
+"""
+import argparse
+import time
+import numpy as np
+
+import rclpy
+from rclpy.node import Node
+from rclpy.time import Time
+from builtin_interfaces.msg import Duration
+from geometry_msgs.msg import PoseStamped
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+import tf2_ros
+
+
+WRIST3_TO_TCP_OFFSET = np.array([0.156492, 0.185430, 0.000002], dtype=np.float64)
+# Top-down 2FG7 grasp orientation (w, x, y, z)
+TOP_DOWN_QUAT = (0.6577, -0.2598, 0.6577, -0.2598)
+
+
+def quat_mul_wxyz(q1, q2):
+    w1, x1, y1, z1 = q1
+    w2, x2, y2, z2 = q2
+    return np.array([
+        w1*w2 - x1*x2 - y1*y2 - z1*z2,
+        w1*x2 + x1*w2 + y1*z2 - z1*y2,
+        w1*y2 - x1*z2 + y1*w2 + z1*x2,
+        w1*z2 + x1*y2 - y1*x2 + z1*w2,
+    ])
+
+
+def quat_rotate(q, v):
+    qv = np.array([0.0, v[0], v[1], v[2]])
+    qc = np.array([q[0], -q[1], -q[2], -q[3]])
+    return quat_mul_wxyz(quat_mul_wxyz(q, qv), qc)[1:4]
+
+
+class PickPlaceDemo(Node):
+    def __init__(self, args):
+        super().__init__("pick_and_place_demo")
+        self.args = args
+        self.pose_pub = self.create_publisher(PoseStamped, "/target_pose", 10)
+        self.grip_pub = self.create_publisher(
+            JointTrajectory, "/sim/sim_gripper_controller/joint_trajectory", 10
+        )
+        self.tf_buffer = tf2_ros.Buffer()
+        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
+
+    def get_tcp_pos(self):
+        try:
+            tf = self.tf_buffer.lookup_transform("world", "sim_ur10e_wrist_3_link", Time())
+            t = tf.transform.translation
+            r = tf.transform.rotation
+            p = np.array([t.x, t.y, t.z])
+            q = np.array([r.w, r.x, r.y, r.z])
+            return p + quat_rotate(q, WRIST3_TO_TCP_OFFSET)
+        except Exception:
+            return None
+
+    def send_pose(self, xyz, quat_wxyz=TOP_DOWN_QUAT):
+        msg = PoseStamped()
+        msg.header.frame_id = "world"
+        msg.pose.position.x = float(xyz[0])
+        msg.pose.position.y = float(xyz[1])
+        msg.pose.position.z = float(xyz[2])
+        msg.pose.orientation.w = float(quat_wxyz[0])
+        msg.pose.orientation.x = float(quat_wxyz[1])
+        msg.pose.orientation.y = float(quat_wxyz[2])
+        msg.pose.orientation.z = float(quat_wxyz[3])
+        self.pose_pub.publish(msg)
+
+    def set_gripper(self, pos_m: float, duration_s: float = 0.8):
+        traj = JointTrajectory()
+        traj.joint_names = ["sim_ur10e_gripper_joint"]
+        pt = JointTrajectoryPoint()
+        pt.positions = [pos_m]
+        sec = int(duration_s)
+        nsec = int((duration_s - sec) * 1e9)
+        pt.time_from_start = Duration(sec=sec, nanosec=nsec)
+        traj.points = [pt]
+        self.grip_pub.publish(traj)
+
+    def move_and_wait(self, label: str, xyz, tol: float = 0.03, timeout: float = 10.0):
+        self.get_logger().info(f"--> [{label}] Target: {np.round(xyz, 3)}")
+        self.send_pose(xyz)
+        t0 = time.monotonic()
+        settled_since = None
+        while time.monotonic() - t0 < timeout:
+            rclpy.spin_once(self, timeout_sec=0.05)
+            tcp = self.get_tcp_pos()
+            if tcp is None:
+                continue
+            err = float(np.linalg.norm(np.array(xyz) - tcp))
+            if err < tol:
+                if settled_since is None:
+                    settled_since = time.monotonic()
+                elif time.monotonic() - settled_since >= 0.6:
+                    self.get_logger().info(f"    [{label}] Reached (err={err*100:.1f} cm)")
+                    return True
+            else:
+                settled_since = None
+        self.get_logger().warn(f"    [{label}] Timeout (proceeding anyway)")
+        return False
+
+    def sleep_spin(self, seconds: float):
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < seconds:
+            rclpy.spin_once(self, timeout_sec=0.05)
+
+    def run(self):
+        px, py, pz = self.args.pick_x, self.args.pick_y, self.args.pick_z
+        dx, dy, dz = self.args.place_x, self.args.place_y, self.args.place_z
+
+        # Wait briefly for publisher/TF discovery
+        self.sleep_spin(1.0)
+
+        self.get_logger().info("1/7 Opening 2FG7 gripper...")
+        self.set_gripper(0.0, 0.5)
+        self.sleep_spin(0.8)
+
+        self.move_and_wait("2/7 Pre-Grasp", [px, py, pz + 0.16])
+        self.move_and_wait("3/7 Grasp", [px, py, pz])
+
+        self.get_logger().info("4/7 Closing 2FG7 gripper...")
+        self.set_gripper(0.024, 0.8)
+        self.sleep_spin(1.2)
+
+        self.move_and_wait("5/7 Lift", [px, py, pz + 0.22], tol=0.04)
+        self.move_and_wait("6/7 Move to Place Zone", [dx, dy, dz + 0.18], tol=0.04)
+        self.move_and_wait("6b/7 Lower to Place", [dx, dy, dz], tol=0.04)
+
+        self.get_logger().info("7/7 Opening 2FG7 gripper (Release)...")
+        self.set_gripper(0.0, 0.6)
+        self.sleep_spin(1.0)
+
+        self.move_and_wait("Retreat", [dx, dy, dz + 0.20], tol=0.04)
+        self.get_logger().info("Pick & Place Demo COMPLETE!")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Pure-RL Pick & Place Demo in Gazebo")
+    parser.add_argument("--pick-x", type=float, default=0.65)
+    parser.add_argument("--pick-y", type=float, default=0.35)
+    parser.add_argument("--pick-z", type=float, default=0.91)
+    parser.add_argument("--place-x", type=float, default=0.65)
+    parser.add_argument("--place-y", type=float, default=1.45)
+    parser.add_argument("--place-z", type=float, default=1.05)
+    args = parser.parse_args()
+
+    rclpy.init()
+    node = PickPlaceDemo(args)
+    try:
+        node.run()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()
