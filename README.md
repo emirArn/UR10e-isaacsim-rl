@@ -83,7 +83,12 @@ Eğitim sonrasında `logs/rsl_rl/ur10e_7dof_vgc10/<RUN_DIR>/exported/policy.pt` 
 
 ## 3. Gazebo Harmonic Dijital İkiz Testleri (ROS 2 Humble / Docker)
 
-> **Ön Koşul:** Bu bölüm için IFARLAB dijital ikiz çalışma alanının (`colcon_ws`, ROS 2 Humble + Gazebo Harmonic) kurulu olması (yerel veya Docker konteyneri içinde) ve konteyner/sistem Python'unda CPU PyTorch'un (`pip install torch --index-url https://download.pytorch.org/whl/cpu`) bulunması gerekir.
+> **Ön Koşul (Gerekli Dijital İkiz Deposu):**
+> Gazebo simülasyonunun (`hil_test_whole_unified.launch.py`) çalışabilmesi için öncelikle ROS 2 Humble + Gazebo Harmonic ortamında (yerel veya Docker konteyneri içinde) aşağıdaki dijital ikiz deposunun `~/colcon_ws/src` altına klonlanıp derlenmiş olması gerekir:
+> - **Dijital İkiz Deposu:** `https://github.com/emirArn/VGC10-Vacuum-Gripper.git` (`main` dalı)
+> - Ayrıca konteyner/sistem Python'unda CPU PyTorch kurulu olmalıdır:
+>   `pip install torch --index-url https://download.pytorch.org/whl/cpu`
+>
 > **Docker Kullanımı:** Bu depo konteynere `-v /path/to/repo:/rl_repo` ile bağlanıp (veya konteyner içine `git clone` yapılarak) aşağıdaki 3 terminal komutu doğrudan konteyner içinde çalıştırılabilir.
 > **Not:** Sistemde farklı bir Conda Python ortamı aktifse, ROS 2 Humble C++ bağlayıcıları (Python 3.10) için düğümler `/usr/bin/python3` ile çalıştırılmalıdır.
 
