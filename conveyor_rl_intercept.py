@@ -163,7 +163,9 @@ class ConveyorInterceptNode(Node):
                 break
         cmd = (
             "source /opt/ros/humble/setup.bash && "
-            "source /home/emirhan/colcon_ws/install/setup.bash && "
+            "for ws in \"${COLCON_WS:-}\" \"$HOME/colcon_ws\" /root/colcon_ws /ros2_ws /ws; do "
+            "  [ -f \"$ws/install/setup.bash\" ] && source \"$ws/install/setup.bash\" && break; "
+            "done; "
             f"ros2 service call {srv_name} conveyorbelt_msgs/srv/ConveyorBeltControl '{{power: {power:.2f}}}'"
         )
         self.get_logger().info(f"[CONVEYOR] Calling {srv_name} power={power:.2f}")

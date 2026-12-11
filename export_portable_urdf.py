@@ -18,7 +18,7 @@ from urllib.parse import unquote
 
 from ament_index_python.packages import get_package_share_directory
 
-EXPORT_DIR = Path("/home/emirhan/isaac_ur10e_export")
+EXPORT_DIR = Path(__file__).resolve().parent
 XACRO_FILE = EXPORT_DIR / "ur10e_ifarlab_cell.urdf.xacro"
 MESHES_DIR = EXPORT_DIR / "meshes"
 
