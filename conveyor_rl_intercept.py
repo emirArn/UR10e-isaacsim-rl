@@ -24,12 +24,19 @@ from rclpy.node import Node
 from rclpy.time import Time
 from builtin_interfaces.msg import Duration
 from geometry_msgs.msg import PoseStamped
+from std_msgs.msg import Bool
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 import tf2_ros
 
 
-WRIST3_TO_TCP_OFFSET = np.array([0.156492, 0.185430, 0.000002], dtype=np.float64)
-TOP_DOWN_QUAT = (0.6577, -0.2598, 0.6577, -0.2598)
+TCP_OFFSETS = {
+    "vgc10": np.array([0.185616, 0.202550, 0.000001], dtype=np.float64),
+    "2fg7":  np.array([0.156492, 0.185430, 0.000002], dtype=np.float64),
+}
+TOP_DOWN_QUATS = {
+    "vgc10": (0.6830, -0.1830, 0.6830, -0.1830),
+    "2fg7":  (0.6577, -0.2598, 0.6577, -0.2598),
+}
 
 
 def quat_mul_wxyz(q1, q2):
@@ -124,7 +131,10 @@ class ConveyorInterceptNode(Node):
     def __init__(self, args):
         super().__init__("conveyor_rl_intercept")
         self.args = args
+        self.tcp_offset = TCP_OFFSETS[args.gripper]
+        self.top_down_quat = TOP_DOWN_QUATS[args.gripper]
         self.pose_pub = self.create_publisher(PoseStamped, "/target_pose", 10)
+        self.suction_pub = self.create_publisher(Bool, "/suction/enable", 10)
         self.grip_pub = self.create_publisher(
             JointTrajectory, "/sim/sim_gripper_controller/joint_trajectory", 10
         )
@@ -163,7 +173,11 @@ class ConveyorInterceptNode(Node):
             stderr=subprocess.DEVNULL,
         )
 
-    def set_gripper(self, pos_m: float, duration_s: float = 0.5):
+    def set_gripper(self, grab: bool, duration_s: float = 0.5):
+        if self.args.gripper == "vgc10":
+            self.suction_pub.publish(Bool(data=grab))
+            return
+        pos_m = 0.024 if grab else 0.0
         traj = JointTrajectory()
         traj.joint_names = ["sim_ur10e_gripper_joint"]
         pt = JointTrajectoryPoint()
@@ -174,16 +188,17 @@ class ConveyorInterceptNode(Node):
         traj.points = [pt]
         self.grip_pub.publish(traj)
 
-    def send_pose(self, xyz, quat_wxyz=TOP_DOWN_QUAT):
+    def send_pose(self, xyz, quat_wxyz=None):
+        q = quat_wxyz or self.top_down_quat
         msg = PoseStamped()
         msg.header.frame_id = "world"
         msg.pose.position.x = float(xyz[0])
         msg.pose.position.y = float(xyz[1])
         msg.pose.position.z = float(xyz[2])
-        msg.pose.orientation.w = float(quat_wxyz[0])
-        msg.pose.orientation.x = float(quat_wxyz[1])
-        msg.pose.orientation.y = float(quat_wxyz[2])
-        msg.pose.orientation.z = float(quat_wxyz[3])
+        msg.pose.orientation.w = float(q[0])
+        msg.pose.orientation.x = float(q[1])
+        msg.pose.orientation.y = float(q[2])
+        msg.pose.orientation.z = float(q[3])
         self.pose_pub.publish(msg)
 
     def get_tcp_pose(self):
@@ -192,7 +207,7 @@ class ConveyorInterceptNode(Node):
             t = tf.transform.translation
             r = tf.transform.rotation
             q = np.array([r.w, r.x, r.y, r.z], dtype=np.float64)
-            pos = np.array([t.x, t.y, t.z], dtype=np.float64) + quat_rotate(q, WRIST3_TO_TCP_OFFSET)
+            pos = np.array([t.x, t.y, t.z], dtype=np.float64) + quat_rotate(q, self.tcp_offset)
             return pos, q
         except Exception:
             return None, None
@@ -209,7 +224,7 @@ class ConveyorInterceptNode(Node):
 
         if self.state == "WAIT_OBJ":
             if obj_pos is not None and tcp is not None:
-                self.set_gripper(0.0, 0.4)
+                self.set_gripper(False, 0.4)
                 self.set_conveyor_power(0.0)
                 self._enter("READY")
             return
@@ -220,7 +235,7 @@ class ConveyorInterceptNode(Node):
         if self.state == "READY":
             ready_tgt = np.array([obj_pos[0], float(np.clip(obj_pos[1], 0.28, 1.70)), obj_pos[2] + 0.16])
             self.send_pose(ready_tgt)
-            dot = abs(float(np.dot(tcp_q, np.array(TOP_DOWN_QUAT))))
+            dot = abs(float(np.dot(tcp_q, np.array(self.top_down_quat))))
             rot_err = 2.0 * math.acos(min(1.0, dot))
             if (float(np.linalg.norm(ready_tgt - tcp)) < 0.05 and rot_err < 0.25) or (now - self.state_t0) > 5.0:
                 if self.args.power != 0:
@@ -255,22 +270,22 @@ class ConveyorInterceptNode(Node):
             xy_err = float(np.linalg.norm(tgt[:2] - tcp[:2]))
             z_err = abs(tgt[2] - tcp[2])
             # Also verify gripper is pointing straight down before descending!
-            dot = abs(float(np.dot(tcp_q, np.array(TOP_DOWN_QUAT))))
+            dot = abs(float(np.dot(tcp_q, np.array(self.top_down_quat))))
             rot_err = 2.0 * math.acos(min(1.0, dot))
             if xy_err < 0.03 and z_err < 0.04 and rot_err < 0.18 and (now - self.state_t0) > 1.0:
                 self._enter("DESCEND")
 
         elif self.state == "DESCEND":
-            tgt = np.array([pred[0], pred[1], pred[2] + 0.01])
+            tgt = np.array([pred[0], pred[1], pred[2] + 0.015])
             self.send_pose(tgt)
             err = float(np.linalg.norm(tgt - tcp))
             if err < 0.025 or (now - self.state_t0) > 3.5:
-                self.set_gripper(0.024, 0.5)
+                self.set_gripper(True, 0.5)
                 self._enter("CLOSE")
 
         elif self.state == "CLOSE":
-            # Keep tracking moving belt while fingers close!
-            tgt = np.array([pred[0], pred[1], pred[2] + 0.01])
+            # Keep tracking moving belt while gripping!
+            tgt = np.array([pred[0], pred[1], pred[2] + 0.015])
             self.send_pose(tgt)
             if (now - self.state_t0) > 0.7:
                 self.grasp_xyz = tcp.copy()
@@ -286,7 +301,7 @@ class ConveyorInterceptNode(Node):
             tgt = np.array([self.args.place_x, self.args.place_y, self.args.place_z])
             self.send_pose(tgt)
             if float(np.linalg.norm(tgt - tcp)) < 0.035 or (now - self.state_t0) > 6.0:
-                self.set_gripper(0.0, 0.5)
+                self.set_gripper(False, 0.5)
                 self._enter("RELEASE")
 
         elif self.state == "RELEASE":
@@ -303,8 +318,9 @@ class ConveyorInterceptNode(Node):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="v2 Moving Conveyor Dynamic Intercept")
-    parser.add_argument("--object-name", type=str, default="GraspCylinder")
+    parser = argparse.ArgumentParser(description="v2 Moving Conveyor Dynamic Intercept (VGC10 / 2FG7)")
+    parser.add_argument("--gripper", choices=["vgc10", "2fg7"], default="vgc10")
+    parser.add_argument("--object-name", type=str, default="RedCube")
     parser.add_argument("--power", type=float, default=3.0, help="Conveyor belt power (0=stationary)")
     parser.add_argument("--variable-speed", action="store_true", help="Vary conveyor speed mid-intercept")
     parser.add_argument("--lead-time", type=float, default=0.18, help="Predictive lead time (s)")

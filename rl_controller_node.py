@@ -34,6 +34,7 @@ from rclpy.time import Time
 from builtin_interfaces.msg import Duration
 from geometry_msgs.msg import PoseStamped
 from sensor_msgs.msg import JointState
+from std_msgs.msg import Bool
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 import tf2_ros
 
@@ -53,8 +54,11 @@ JOINT_LIMITS_LOW = np.array([0.08, -6.10, -6.10, -3.05, -6.10, -6.10, -6.10], dt
 JOINT_LIMITS_HIGH = np.array([1.92,  6.10,  6.10,  3.05,  6.10,  6.10,  6.10], dtype=np.float64)
 
 
-# Exact static offset from wrist_3_link to gripper_tcp (matches Isaac Lab FrameTransformerCfg)
-WRIST3_TO_TCP_OFFSET = np.array([0.156492, 0.185430, 0.000002], dtype=np.float64)
+# Exact static TCP offsets from wrist_3_link (matches Isaac Lab FrameTransformerCfg)
+TCP_OFFSETS = {
+    "vgc10": np.array([0.185616, 0.202550, 0.000001], dtype=np.float64),
+    "2fg7":  np.array([0.156492, 0.185430, 0.000002], dtype=np.float64),
+}
 
 
 def quat_rotate_vec_wxyz(q: np.ndarray, v: np.ndarray) -> np.ndarray:
@@ -145,6 +149,7 @@ class RLControllerNode(Node):
         self.joint_names = [f"{prefix}{n}" for n in BASE_JOINT_NAMES]
         self.wrist3_frame = f"{prefix}ur10e_wrist_3_link"
         self.world_frame = "world"
+        self.tcp_offset = TCP_OFFSETS[args.gripper]
 
         joint_states_topic = "/sim/joint_states" if args.sim else "/joint_states"
         traj_topic = (
@@ -218,11 +223,13 @@ class RLControllerNode(Node):
         )
         self.traj_pub = self.create_publisher(JointTrajectory, traj_topic, 10)
         self.gripper_pub = self.create_publisher(JointTrajectory, self.gripper_topic, 10)
+        self.suction_pub = self.create_publisher(Bool, "/suction/enable", 10)
         self.timer = self.create_timer(self.dt, self._control_loop)
 
         self.get_logger().info(
             f"RLControllerNode ready | rate={args.rate:.1f} Hz | sim={args.sim} | "
-            f"wrist3={self.wrist3_frame} (+TCP offset) | pub={traj_topic} | waiting for /target_pose..."
+            f"gripper={args.gripper} | wrist3={self.wrist3_frame} (+TCP offset) | "
+            f"pub={traj_topic} | waiting for /target_pose..."
         )
 
     def _js_cb(self, msg: JointState):
@@ -270,13 +277,17 @@ class RLControllerNode(Node):
             r = tf.transform.rotation
             w3_pos = np.array([t.x, t.y, t.z], dtype=np.float64)
             w3_quat = np.array([r.w, r.x, r.y, r.z], dtype=np.float64)
-            tcp_pos = w3_pos + quat_rotate_vec_wxyz(w3_quat, WRIST3_TO_TCP_OFFSET)
+            tcp_pos = w3_pos + quat_rotate_vec_wxyz(w3_quat, self.tcp_offset)
             return tcp_pos, w3_quat
         except Exception as e:
             self._last_tf_err = str(e)
             return None
 
-    def _command_gripper(self, pos_m: float, duration_s: float = 0.6):
+    def _command_gripper(self, close: bool, duration_s: float = 0.6):
+        if self.args.gripper == "vgc10":
+            self.suction_pub.publish(Bool(data=close))
+            return
+        pos_m = 0.025 if close else 0.0
         traj = JointTrajectory()
         traj.joint_names = [self.gripper_joint]
         pt = JointTrajectoryPoint()
@@ -356,8 +367,8 @@ class RLControllerNode(Node):
                 if self.in_tolerance_since is None:
                     self.in_tolerance_since = now
                 elif (now - self.in_tolerance_since) >= 0.5:
-                    self.get_logger().info("Target reached! Closing OnRobot 2FG7 gripper...")
-                    self._command_gripper(0.025, duration_s=0.6)
+                    self.get_logger().info(f"Target reached! Activating {self.args.gripper} gripper...")
+                    self._command_gripper(True, duration_s=0.6)
                     self.pick_state = "CLOSING"
                     self.pick_timer_start = now
             else:
@@ -418,6 +429,7 @@ class RLControllerNode(Node):
 def main():
     parser = argparse.ArgumentParser(description="30 Hz RL Controller Node + Safety Wrapper")
     parser.add_argument("--sim", action="store_true", help="Run against Gazebo /sim controllers")
+    parser.add_argument("--gripper", choices=["vgc10", "2fg7"], default="vgc10", help="Active end-effector")
     parser.add_argument("--policy", type=str, default="", help="Path to TorchScript policy.pt")
     parser.add_argument("--rate", type=float, default=30.0, help="Control loop rate (Hz)")
     parser.add_argument("--horizon", type=float, default=0.0, help="Trajectory horizon (s); 0 => 3x dt")
