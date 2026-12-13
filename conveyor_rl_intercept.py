@@ -177,7 +177,8 @@ class ConveyorInterceptNode(Node):
 
     def set_gripper(self, grab: bool, duration_s: float = 0.5):
         if self.args.gripper == "vgc10":
-            self.suction_pub.publish(Bool(data=grab))
+            for _ in range(5):
+                self.suction_pub.publish(Bool(data=grab))
             return
         pos_m = 0.024 if grab else 0.0
         traj = JointTrajectory()
@@ -262,52 +263,82 @@ class ConveyorInterceptNode(Node):
             return
 
         # Predictive intercept target: current pos + velocity * lead_time
-        pred = obj_pos + obj_vel * self.args.lead_time
-        # Clamp Y inside safe rail reach
-        pred[1] = float(np.clip(pred[1], 0.12, 1.80))
+        raw_pred = obj_pos + obj_vel * self.args.lead_time
+        # Clamp Y inside safe rail reach for robot command
+        pred = raw_pred.copy()
+        pred[1] = float(np.clip(pred[1], 0.14, 1.80))
 
         if self.state == "TRACK":
             tgt = np.array([pred[0], pred[1], pred[2] + 0.14])
             self.send_pose(tgt)
-            xy_err = float(np.linalg.norm(tgt[:2] - tcp[:2]))
+            # Measure XY error against ACTUAL (unclamped) object so robot waits until cube enters reach!
+            xy_err = float(np.linalg.norm(raw_pred[:2] - tcp[:2]))
             z_err = abs(tgt[2] - tcp[2])
             # Also verify gripper is pointing straight down before descending!
             dot = abs(float(np.dot(tcp_q, np.array(self.top_down_quat))))
             rot_err = 2.0 * math.acos(min(1.0, dot))
-            if xy_err < 0.03 and z_err < 0.04 and rot_err < 0.18 and (now - self.state_t0) > 1.0:
+            in_zone = obj_pos[1] >= 0.16
+            if in_zone and xy_err < 0.03 and z_err < 0.04 and rot_err < 0.18 and (now - self.state_t0) > 0.5:
                 self._enter("DESCEND")
 
         elif self.state == "DESCEND":
-            tgt = np.array([pred[0], pred[1], pred[2] + 0.015])
+            z_grasp = 0.005 if self.args.gripper == "vgc10" else 0.015
+            tgt = np.array([pred[0], pred[1], pred[2] + z_grasp])
             self.send_pose(tgt)
-            err = float(np.linalg.norm(tgt - tcp))
+            actual_tgt = np.array([raw_pred[0], raw_pred[1], raw_pred[2] + z_grasp])
+            err = float(np.linalg.norm(actual_tgt - tcp))
             if err < 0.025 or (now - self.state_t0) > 3.5:
                 self.set_gripper(True, 0.5)
                 self._enter("CLOSE")
 
         elif self.state == "CLOSE":
-            # Keep tracking moving belt while gripping!
-            tgt = np.array([pred[0], pred[1], pred[2] + 0.015])
+            # Keep tracking moving belt while gripping & continuously enable suction!
+            z_grasp = 0.005 if self.args.gripper == "vgc10" else 0.015
+            tgt = np.array([pred[0], pred[1], pred[2] + z_grasp])
             self.send_pose(tgt)
+            if self.args.gripper == "vgc10":
+                self.suction_pub.publish(Bool(data=True))
             if (now - self.state_t0) > 0.7:
                 self.grasp_xyz = tcp.copy()
                 self._enter("LIFT")
 
         elif self.state == "LIFT":
-            tgt = np.array([self.grasp_xyz[0], self.grasp_xyz[1], self.grasp_xyz[2] + 0.24])
+            tgt = np.array([self.grasp_xyz[0], self.grasp_xyz[1], min(self.grasp_xyz[2] + 0.24, 1.40)])
             self.send_pose(tgt)
             if abs(tgt[2] - tcp[2]) < 0.04 or (now - self.state_t0) > 3.0:
+                self._enter("PLACE_APPROACH")
+
+        elif self.state == "PLACE_APPROACH":
+            z_above = min(self.args.place_z + 0.14, 1.42)
+            tgt = np.array([self.args.place_x, self.args.place_y, z_above])
+            self.send_pose(tgt)
+            if float(np.linalg.norm(tgt - tcp)) < 0.035 or (now - self.state_t0) > 6.0:
+                self.place_settled_t0 = None
                 self._enter("PLACE")
 
         elif self.state == "PLACE":
             tgt = np.array([self.args.place_x, self.args.place_y, self.args.place_z])
             self.send_pose(tgt)
-            if float(np.linalg.norm(tgt - tcp)) < 0.035 or (now - self.state_t0) > 6.0:
+            err = float(np.linalg.norm(tgt - tcp))
+            if err < 0.025:
+                if self.place_settled_t0 is None:
+                    self.place_settled_t0 = now
+            else:
+                self.place_settled_t0 = None
+            settled = self.place_settled_t0 is not None and (now - self.place_settled_t0) >= 0.35
+            if settled or (now - self.state_t0) > 5.0:
                 self.set_gripper(False, 0.5)
                 self._enter("RELEASE")
 
         elif self.state == "RELEASE":
-            if (now - self.state_t0) > 1.0:
+            if (now - self.state_t0) > 0.6:
+                self._enter("RETREAT")
+
+        elif self.state == "RETREAT":
+            z_above = min(self.args.place_z + 0.14, 1.42)
+            tgt = np.array([self.args.place_x, self.args.place_y, z_above])
+            self.send_pose(tgt)
+            if float(np.linalg.norm(tgt - tcp)) < 0.04 or (now - self.state_t0) > 3.0:
                 self.set_conveyor_power(0.0)
                 self._enter("DONE")
                 self.get_logger().info("Dynamic Conveyor Intercept COMPLETE!")
@@ -319,6 +350,15 @@ class ConveyorInterceptNode(Node):
             self.last_log = now
 
 
+REDCUBE_TOP_Z_OFFSET = 0.0075
+PLACE_TARGETS = {
+    "toolkit1": (0.8397, 0.9942, 1.2175 + REDCUBE_TOP_Z_OFFSET),
+    "toolkit2": (0.8397, 1.2062, 1.2175 + REDCUBE_TOP_Z_OFFSET),
+    "toolkit3": (0.8397, 1.4182, 1.2175 + REDCUBE_TOP_Z_OFFSET),
+    "toolkit4": (0.8397, 1.6302, 1.2175 + REDCUBE_TOP_Z_OFFSET),
+}
+
+
 def main():
     parser = argparse.ArgumentParser(description="v2 Moving Conveyor Dynamic Intercept (VGC10 / 2FG7)")
     parser.add_argument("--gripper", choices=["vgc10", "2fg7"], default="vgc10")
@@ -326,10 +366,20 @@ def main():
     parser.add_argument("--power", type=float, default=3.0, help="Conveyor belt power (0=stationary)")
     parser.add_argument("--variable-speed", action="store_true", help="Vary conveyor speed mid-intercept")
     parser.add_argument("--lead-time", type=float, default=0.18, help="Predictive lead time (s)")
-    parser.add_argument("--place-x", type=float, default=0.65)
-    parser.add_argument("--place-y", type=float, default=1.55)
-    parser.add_argument("--place-z", type=float, default=1.10)
+    parser.add_argument("--target", choices=list(PLACE_TARGETS.keys()), default="toolkit1",
+                        help="Preset toolkit bin (toolkit1..toolkit4)")
+    parser.add_argument("--place-x", type=float, default=None)
+    parser.add_argument("--place-y", type=float, default=None)
+    parser.add_argument("--place-z", type=float, default=None)
     args = parser.parse_args()
+
+    tx, ty, tz = PLACE_TARGETS[args.target]
+    if args.place_x is None:
+        args.place_x = tx
+    if args.place_y is None:
+        args.place_y = ty
+    if args.place_z is None:
+        args.place_z = tz
 
     rclpy.init()
     node = ConveyorInterceptNode(args)

@@ -87,7 +87,9 @@ class PickPlaceDemo(Node):
 
     def set_gripper(self, grab: bool, duration_s: float = 0.6):
         if self.args.gripper == "vgc10":
-            self.suction_pub.publish(Bool(data=grab))
+            for _ in range(5):
+                self.suction_pub.publish(Bool(data=grab))
+                time.sleep(0.03)
             return
         pos_m = 0.024 if grab else 0.0
         traj = JointTrajectory()
@@ -144,16 +146,25 @@ class PickPlaceDemo(Node):
         self.set_gripper(True, 0.8)
         self.sleep_spin(1.2)
 
-        self.move_and_wait("5/7 Lift", [px, py, pz + 0.22], tol=0.04)
-        self.move_and_wait("6/7 Move to Place Zone", [dx, dy, dz + 0.18], tol=0.04)
-        self.move_and_wait("6b/7 Lower to Place", [dx, dy, dz], tol=0.04)
+        self.move_and_wait("5/7 Lift", [px, py, min(pz + 0.22, 1.40)], tol=0.04)
+        self.move_and_wait("6/7 Move to Place Zone", [dx, dy, min(dz + 0.14, 1.42)], tol=0.04)
+        self.move_and_wait("6b/7 Lower to Place", [dx, dy, dz], tol=0.03)
 
         self.get_logger().info(f"7/7 Releasing {self.args.gripper} gripper...")
         self.set_gripper(False, 0.6)
         self.sleep_spin(1.0)
 
-        self.move_and_wait("Retreat", [dx, dy, dz + 0.20], tol=0.04)
+        self.move_and_wait("Retreat", [dx, dy, min(dz + 0.14, 1.42)], tol=0.04)
         self.get_logger().info("Pick & Place Demo COMPLETE!")
+
+
+REDCUBE_TOP_Z_OFFSET = 0.0075
+PLACE_TARGETS = {
+    "toolkit1": (0.8397, 0.9942, 1.2175 + REDCUBE_TOP_Z_OFFSET),
+    "toolkit2": (0.8397, 1.2062, 1.2175 + REDCUBE_TOP_Z_OFFSET),
+    "toolkit3": (0.8397, 1.4182, 1.2175 + REDCUBE_TOP_Z_OFFSET),
+    "toolkit4": (0.8397, 1.6302, 1.2175 + REDCUBE_TOP_Z_OFFSET),
+}
 
 
 def main():
@@ -161,11 +172,21 @@ def main():
     parser.add_argument("--gripper", choices=["vgc10", "2fg7"], default="vgc10")
     parser.add_argument("--pick-x", type=float, default=0.649)
     parser.add_argument("--pick-y", type=float, default=0.35)
-    parser.add_argument("--pick-z", type=float, default=0.885)
-    parser.add_argument("--place-x", type=float, default=0.65)
-    parser.add_argument("--place-y", type=float, default=1.45)
-    parser.add_argument("--place-z", type=float, default=1.05)
+    parser.add_argument("--pick-z", type=float, default=0.878)
+    parser.add_argument("--target", choices=list(PLACE_TARGETS.keys()), default="toolkit1",
+                        help="Preset toolkit bin (toolkit1..toolkit4)")
+    parser.add_argument("--place-x", type=float, default=None)
+    parser.add_argument("--place-y", type=float, default=None)
+    parser.add_argument("--place-z", type=float, default=None)
     args = parser.parse_args()
+
+    tx, ty, tz = PLACE_TARGETS[args.target]
+    if args.place_x is None:
+        args.place_x = tx
+    if args.place_y is None:
+        args.place_y = ty
+    if args.place_z is None:
+        args.place_z = tz
 
     rclpy.init()
     node = PickPlaceDemo(args)
