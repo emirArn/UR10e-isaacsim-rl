@@ -32,7 +32,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.time import Time
 from builtin_interfaces.msg import Duration
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, Vector3Stamped
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
@@ -171,6 +171,7 @@ class RLControllerNode(Node):
 
         # Load TorchScript policy or run in dummy (zero-action) mode
         self.policy: Optional[torch.jit.ScriptModule] = None
+        self.obs_dim: int = 34
         if args.policy:
             self.policy = torch.jit.load(args.policy, map_location="cpu")
             self.policy.eval()
@@ -181,7 +182,17 @@ class RLControllerNode(Node):
                 self.get_logger().info(
                     "Disabled redundant Isaac PD gravity_shift (stiffness=1e9) for stiff position controller."
                 )
-            self.get_logger().info(f"Loaded TorchScript policy: {args.policy}")
+            # Auto-detect v1 (34-D) vs v2 moving-conveyor (37-D with target_vel)
+            for candidate_dim in (37, 34):
+                try:
+                    with torch.no_grad():
+                        self.policy(torch.zeros(1, candidate_dim, dtype=torch.float32))
+                    self.obs_dim = candidate_dim
+                    break
+                except Exception:
+                    pass
+            mode_tag = "v2 (37-D + target_vel)" if self.obs_dim == 37 else "v1 (34-D static)"
+            self.get_logger().info(f"Loaded TorchScript policy: {args.policy} | mode={mode_tag}")
         else:
             self.get_logger().warn(
                 "No --policy provided: running in DUMMY mode (zero action, safe hold)."
@@ -203,6 +214,8 @@ class RLControllerNode(Node):
 
         self.target_pos: Optional[np.ndarray] = None
         self.target_quat_wxyz: Optional[np.ndarray] = None
+        self.target_vel = np.zeros(3, dtype=np.float64)
+        self.last_vel_time: float = 0.0
 
         # Hybrid Pick state machine
         self.in_tolerance_since: Optional[float] = None
@@ -220,6 +233,9 @@ class RLControllerNode(Node):
         )
         self.target_sub = self.create_subscription(
             PoseStamped, "/target_pose", self._target_cb, 10
+        )
+        self.target_vel_sub = self.create_subscription(
+            Vector3Stamped, "/target_vel", self._target_vel_cb, 10
         )
         self.traj_pub = self.create_publisher(JointTrajectory, traj_topic, 10)
         self.gripper_pub = self.create_publisher(JointTrajectory, self.gripper_topic, 10)
@@ -241,6 +257,12 @@ class RLControllerNode(Node):
                 else:
                     self.qd_map[name] = 0.0
         self.last_js_time = time.monotonic()
+
+    def _target_vel_cb(self, msg: Vector3Stamped):
+        self.target_vel = np.array(
+            [msg.vector.x, msg.vector.y, msg.vector.z], dtype=np.float64
+        )
+        self.last_vel_time = time.monotonic()
 
     def _target_cb(self, msg: PoseStamped):
         p = msg.pose.position
@@ -350,8 +372,11 @@ class RLControllerNode(Node):
         policy_target_pos = self.target_pos + np.array([0.0, 0.0, self.args.z_offset], dtype=np.float64)
         policy_pos_err = policy_target_pos - tcp_pos
 
-        # Build exact 34-D observation vector
-        obs = np.concatenate([
+        # Expire stale /target_vel back to zero so static targets always get v=0
+        active_vel = self.target_vel if (now - self.last_vel_time) < 0.25 else np.zeros(3, dtype=np.float64)
+
+        # Build exact 34-D (v1) or 37-D (v2) observation vector
+        obs_parts = [
             q_curr,                  # 7
             qd_curr,                 # 7
             policy_target_pos,       # 3
@@ -359,7 +384,10 @@ class RLControllerNode(Node):
             policy_pos_err,          # 3
             rot_err,                 # 3
             self.last_action,        # 7
-        ]).astype(np.float32)
+        ]
+        if self.obs_dim == 37:
+            obs_parts.append(active_vel)  # 3
+        obs = np.concatenate(obs_parts).astype(np.float32)
 
         # Hybrid Pick state machine
         if self.args.auto_pick and self.pick_state == "REACHING":
@@ -382,10 +410,11 @@ class RLControllerNode(Node):
                 )
             return  # Hold arm still while fingers close
 
-        # Deadband: when already locked onto target (<8 mm & <0.04 rad), hold rock-steady
+        # Deadband: when locked onto a STATIC target (<8 mm & <0.04 rad), hold rock-steady
         pos_err_norm = float(np.linalg.norm(pos_err))
         rot_err_norm = float(np.linalg.norm(rot_err))
-        if pos_err_norm < 0.008 and rot_err_norm < 0.04:
+        target_speed = float(np.linalg.norm(active_vel))
+        if target_speed < 0.01 and pos_err_norm < 0.008 and rot_err_norm < 0.04:
             self.safety.reset()
             self.last_action[:] = 0.0
             if now - self.last_log_time >= 1.0:

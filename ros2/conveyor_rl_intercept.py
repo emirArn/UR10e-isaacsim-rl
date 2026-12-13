@@ -23,7 +23,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.time import Time
 from builtin_interfaces.msg import Duration
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, Vector3Stamped
 from std_msgs.msg import Bool
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 import tf2_ros
@@ -134,6 +134,7 @@ class ConveyorInterceptNode(Node):
         self.tcp_offset = TCP_OFFSETS[args.gripper]
         self.top_down_quat = TOP_DOWN_QUATS[args.gripper]
         self.pose_pub = self.create_publisher(PoseStamped, "/target_pose", 10)
+        self.vel_pub = self.create_publisher(Vector3Stamped, "/target_vel", 10)
         self.suction_pub = self.create_publisher(Bool, "/suction/enable", 10)
         self.grip_pub = self.create_publisher(
             JointTrajectory, "/sim/sim_gripper_controller/joint_trajectory", 10
@@ -191,7 +192,7 @@ class ConveyorInterceptNode(Node):
         traj.points = [pt]
         self.grip_pub.publish(traj)
 
-    def send_pose(self, xyz, quat_wxyz=None):
+    def send_pose(self, xyz, quat_wxyz=None, vel=None):
         q = quat_wxyz or self.top_down_quat
         msg = PoseStamped()
         msg.header.frame_id = "world"
@@ -203,6 +204,14 @@ class ConveyorInterceptNode(Node):
         msg.pose.orientation.y = float(q[2])
         msg.pose.orientation.z = float(q[3])
         self.pose_pub.publish(msg)
+
+        v_msg = Vector3Stamped()
+        v_msg.header.frame_id = "world"
+        if vel is not None:
+            v_msg.vector.x = float(vel[0])
+            v_msg.vector.y = float(vel[1])
+            v_msg.vector.z = float(vel[2])
+        self.vel_pub.publish(v_msg)
 
     def get_tcp_pose(self):
         try:
@@ -270,7 +279,7 @@ class ConveyorInterceptNode(Node):
 
         if self.state == "TRACK":
             tgt = np.array([pred[0], pred[1], pred[2] + 0.14])
-            self.send_pose(tgt)
+            self.send_pose(tgt, vel=obj_vel)
             # Measure XY error against ACTUAL (unclamped) object so robot waits until cube enters reach!
             xy_err = float(np.linalg.norm(raw_pred[:2] - tcp[:2]))
             z_err = abs(tgt[2] - tcp[2])
@@ -284,7 +293,7 @@ class ConveyorInterceptNode(Node):
         elif self.state == "DESCEND":
             z_grasp = 0.005 if self.args.gripper == "vgc10" else 0.015
             tgt = np.array([pred[0], pred[1], pred[2] + z_grasp])
-            self.send_pose(tgt)
+            self.send_pose(tgt, vel=obj_vel)
             actual_tgt = np.array([raw_pred[0], raw_pred[1], raw_pred[2] + z_grasp])
             err = float(np.linalg.norm(actual_tgt - tcp))
             if err < 0.025 or (now - self.state_t0) > 3.5:
@@ -295,7 +304,7 @@ class ConveyorInterceptNode(Node):
             # Keep tracking moving belt while gripping & continuously enable suction!
             z_grasp = 0.005 if self.args.gripper == "vgc10" else 0.015
             tgt = np.array([pred[0], pred[1], pred[2] + z_grasp])
-            self.send_pose(tgt)
+            self.send_pose(tgt, vel=obj_vel)
             if self.args.gripper == "vgc10":
                 self.suction_pub.publish(Bool(data=True))
             if (now - self.state_t0) > 0.7:
@@ -366,12 +375,16 @@ def main():
     parser.add_argument("--power", type=float, default=3.0, help="Conveyor belt power (0=stationary)")
     parser.add_argument("--variable-speed", action="store_true", help="Vary conveyor speed mid-intercept")
     parser.add_argument("--lead-time", type=float, default=0.18, help="Predictive lead time (s)")
+    parser.add_argument("--v2", action="store_true", help="Use pure v2 velocity-aware mode (sets lead-time=0.0)")
     parser.add_argument("--target", choices=list(PLACE_TARGETS.keys()), default="toolkit1",
                         help="Preset toolkit bin (toolkit1..toolkit4)")
     parser.add_argument("--place-x", type=float, default=None)
     parser.add_argument("--place-y", type=float, default=None)
     parser.add_argument("--place-z", type=float, default=None)
     args = parser.parse_args()
+
+    if args.v2:
+        args.lead_time = 0.0
 
     tx, ty, tz = PLACE_TARGETS[args.target]
     if args.place_x is None:
