@@ -74,8 +74,8 @@ class SensorConveyorRLNode(Node):
         super().__init__("sensor_conveyor_rl")
         self.args = args
 
-        # Gazebo conveyor max_velocity = 1.0 m/s -> v_belt = power / 100.0
-        self.belt_vel_y = float(args.power) / 100.0
+        # Calibrated Gazebo belt speed (~0.00905 m/s per power unit, measured via start->end sensors)
+        self.belt_vel_y = float(args.power) * float(args.vel_scale)
         self.bridge_proc = None
 
         if args.sim and not args.no_bridge:
@@ -106,11 +106,13 @@ class SensorConveyorRLNode(Node):
             LaserScan, "/sensor_end_scan", self._end_scan_cb, qos_profile_sensor_data
         )
 
-        self.state = "HOVER_START"
+        self.state = "SAFE_APPROACH"
         self.state_t0 = time.monotonic()
         self.last_log = 0.0
         self.place_settled_t0 = None
         self.grasp_y = args.end_grasp_y
+        self.conveyor_running = False
+        self.end_trigger_t0 = 0.0
 
         self.timer = self.create_timer(1.0 / 30.0, self._loop)
         self.get_logger().info(
@@ -219,17 +221,28 @@ class SensorConveyorRLNode(Node):
             return
 
         bx = self.args.belt_x
-        z_track = self.args.grasp_z + 0.13
+        z_safe = 1.30
+        z_track = self.args.grasp_z + 0.12  # ~0.994 m: comfortable height above box during entire track
         tx, ty, tz = PLACE_TARGETS[self.args.target]
 
-        if self.state == "HOVER_START":
+        if self.state == "SAFE_APPROACH":
+            # Move high above conveyor first so arm NEVER hits the belt from home pose!
+            self.set_vacuum(False, repeat=1)
+            tgt = np.array([bx, self.args.hover_y, z_safe])
+            self.send_pose(tgt)
+            if float(np.linalg.norm(tgt - tcp)) < 0.05 or (now - self.state_t0) > 6.0:
+                self._enter("HOVER_START")
+
+        elif self.state == "HOVER_START":
             self.set_vacuum(False, repeat=1)
             tgt = np.array([bx, self.args.hover_y, z_track])
             self.send_pose(tgt)
-            if float(np.linalg.norm(tgt - tcp)) < 0.035 or (now - self.state_t0) > 6.0:
+            if float(np.linalg.norm(tgt - tcp)) < 0.035 or (now - self.state_t0) > 4.0:
                 self.start_triggered = False
                 self.end_triggered = False
-                self.set_conveyor_power(self.args.power)
+                if not self.conveyor_running:
+                    self.set_conveyor_power(self.args.power)
+                    self.conveyor_running = True
                 self._enter("WAIT_START")
 
         elif self.state == "WAIT_START":
@@ -239,39 +252,33 @@ class SensorConveyorRLNode(Node):
                 self._enter("TRACK_BELT")
 
         elif self.state == "TRACK_BELT":
-            # Dead-reckon cube center along +Y from sensor_start using conveyor velocity
+            # Track moving cube at constant safe height z_track, matching exact belt velocity!
             elapsed = now - self.start_trigger_t0
             y_est = (SENSOR_START_Y - self.args.cube_half_len) + self.belt_vel_y * elapsed
-            y_cmd = float(np.clip(y_est, self.args.hover_y, self.args.end_grasp_y))
+            y_cmd = float(np.clip(y_est, self.args.hover_y, 0.54))
             vel = np.array([0.0, self.belt_vel_y, 0.0]) if y_est >= self.args.hover_y else np.zeros(3)
             self.send_pose([bx, y_cmd, z_track], vel=vel)
 
             if self.end_triggered:
-                # Stop belt cleanly right at sensor_end (~3 cm before belt edge)
-                self.set_conveyor_power(0.0)
-                self.grasp_y = self.args.end_grasp_y
-                self._enter("DESCEND")
-
-        elif self.state == "DESCEND":
-            tgt = np.array([bx, self.grasp_y, self.args.grasp_z])
-            self.send_pose(tgt)
-            xy_err = float(np.linalg.norm(tgt[:2] - tcp[:2]))
-            z_err = abs(tgt[2] - tcp[2])
-            if (xy_err < 0.020 and z_err < 0.008) or (now - self.state_t0) > 2.5:
+                # Conveyor keeps running! Descend straight down & grab on the fly!
+                self.end_trigger_t0 = now
                 self.set_vacuum(True, repeat=5)
-                self._enter("GRAB")
+                self._enter("GRAB_ON_FLY")
 
-        elif self.state == "GRAB":
-            tgt = np.array([bx, self.grasp_y, self.args.grasp_z])
-            self.send_pose(tgt)
+        elif self.state == "GRAB_ON_FLY":
+            # Descend from z_track -> grasp_z while still matching v_belt!
+            dt_end = now - self.end_trigger_t0
+            y_now = float(np.clip(self.args.end_grasp_y + self.belt_vel_y * dt_end, self.args.hover_y, 0.56))
+            self.send_pose([bx, y_now, self.args.grasp_z], vel=[0.0, self.belt_vel_y, 0.0])
             self.set_vacuum(True, repeat=1)
-            if (now - self.state_t0) > 0.6:
+            if dt_end >= self.args.grab_time:
+                self.grasp_y = y_now
                 self._enter("LIFT")
 
         elif self.state == "LIFT":
             tgt = np.array([bx, self.grasp_y, min(self.args.grasp_z + 0.24, 1.38)])
             self.send_pose(tgt)
-            if abs(tgt[2] - tcp[2]) < 0.04 or (now - self.state_t0) > 3.0:
+            if abs(tgt[2] - tcp[2]) < 0.04 or (now - self.state_t0) > 2.5:
                 self._enter("PLACE_APPROACH")
 
         elif self.state == "PLACE_APPROACH":
@@ -320,7 +327,9 @@ def main():
     parser.add_argument("--hover-y", type=float, default=-0.20, help="Initial hover Y right above sensor_start")
     parser.add_argument("--end-grasp-y", type=float, default=0.47, help="Cube center Y when front hits sensor_end")
     parser.add_argument("--grasp-z", type=float, default=0.874, help="VGC10 grasp height (m)")
-    parser.add_argument("--cube-half-len", type=float, default=0.042, help="Half-length of box along Y (m)")
+    parser.add_argument("--grab-time", type=float, default=0.70, help="Seconds to descend & vacuum on the fly at sensor_end")
+    parser.add_argument("--vel-scale", type=float, default=0.00905, help="Measured belt m/s per power unit")
+    parser.add_argument("--cube-half-len", type=float, default=0.070, help="Half-length of RedCube along Y (m)")
     parser.add_argument("--sensor-thresh", type=float, default=0.25, help="LaserScan trigger distance (m)")
     args = parser.parse_args()
 
