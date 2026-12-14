@@ -286,7 +286,7 @@ class ConveyorInterceptNode(Node):
             # Also verify gripper is pointing straight down before descending!
             dot = abs(float(np.dot(tcp_q, np.array(self.top_down_quat))))
             rot_err = 2.0 * math.acos(min(1.0, dot))
-            in_zone = obj_pos[1] >= 0.16
+            in_zone = obj_pos[1] >= self.args.grasp_min_y
             if in_zone and xy_err < 0.03 and z_err < 0.04 and rot_err < 0.18 and (now - self.state_t0) > 0.5:
                 self._enter("DESCEND")
 
@@ -376,6 +376,8 @@ def main():
     parser.add_argument("--variable-speed", action="store_true", help="Vary conveyor speed mid-intercept")
     parser.add_argument("--lead-time", type=float, default=0.18, help="Predictive lead time (s)")
     parser.add_argument("--v2", action="store_true", help="Use pure v2 velocity-aware mode (sets lead-time=0.0)")
+    parser.add_argument("--grasp-min-y", type=float, default=0.16,
+                        help="Minimum object Y (m) before descending to grasp (e.g. 0.55 to track along belt)")
     parser.add_argument("--target", choices=list(PLACE_TARGETS.keys()), default="toolkit1",
                         help="Preset toolkit bin (toolkit1..toolkit4)")
     parser.add_argument("--place-x", type=float, default=None)
